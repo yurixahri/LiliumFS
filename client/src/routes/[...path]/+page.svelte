@@ -15,8 +15,21 @@
     import { authenticate, authorize, getInfo } from "$lib/auth/info";
 	
 
-    let currentPath = $derived($page.url.pathname.replace("/", ""));
-    let breadcrumb = $derived(currentPath.split("/").slice(0, currentPath.split("/").length-1))
+    let pathSegments = $derived(
+        $page.url.pathname
+            .split("/")
+            .filter(Boolean)
+            .map((seg) => {
+                try {
+                    return decodeURIComponent(seg);
+                } catch {
+                    return seg;
+                }
+            })
+    );
+    let currentPath = $derived(pathSegments.join("/"));
+    let encodedPath = $derived(pathSegments.map(encodeURIComponent).join("/"));
+    let breadcrumb = $derived(pathSegments);
     let currentSources: {dirs: any[], files: any[], can_see: boolean, can_download: boolean, can_upload: boolean, can_delete: boolean, total_size: number} = $state({
         dirs: [],
         files: [],
@@ -32,13 +45,14 @@
     async function getSources(){
         isFetching = true;
         try {
-            let result = await fetch(rootApi + "api/getSources/" + encodeURIComponent(currentPath));
+            let result = await fetch(rootApi + "api/getSources/" + encodedPath);
             currentSources = await result.json();        
-            isFetching = false;
             selectedSources.files = [];
             selectedSources.dirs = [];
         } catch (error) {
 
+        } finally {
+            isFetching = false;
         }
     }
 
@@ -70,6 +84,8 @@
     })
 
     async function startUpload(){
+        if (files == null || files.length === 0) return;
+
         function connectWebSocket(url: string) : Promise<WebSocket> {
             return new Promise((resolve, reject) => {
                 const socket = new WebSocket(url);
@@ -81,12 +97,21 @@
 
         let wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         let wsUrl = wsProtocol + "//" + window.location.host + "/__/ws";
-        const pendingResolvers: Record<number, (data: any) => void> = {};
+        const pendingResolvers: Record<number, { resolve: (data: any) => void; reject: (err: Error) => void }> = {};
+
+        function rejectAllPending(reason: string) {
+            for (const key of Object.keys(pendingResolvers)) {
+                const k = Number(key);
+                pendingResolvers[k].reject(new Error(reason));
+                delete pendingResolvers[k];
+            }
+        }
     
         let socket: WebSocket;
         try{
-            socket = await connectWebSocket(`${wsUrl}?path=${currentPath}`);
+            socket = await connectWebSocket(`${wsUrl}?path=${encodedPath}`);
         }catch{
+            toast.error("Could not connect for upload", { duration: 5000 });
             return;
         }
         
@@ -95,17 +120,21 @@
             
             switch (ret.event){
                 case EVENTS.UPLOAD_START:
-                    pendingResolvers[ret.event](ret.data);
+                    pendingResolvers[ret.event]?.resolve(ret.data);
                     delete pendingResolvers[ret.event];
+                    break;
+                case EVENTS.UPLOAD_ERROR:
+                    rejectAllPending(ret.data || "Upload error");
                     break;
             }
         };
-    
-        
+
+        socket.onerror = () => rejectAllPending("WebSocket error");
+        socket.onclose = () => rejectAllPending("WebSocket closed");
     
         function waitForEvent(event: number): Promise<any> {
-            return new Promise((resolve) => {
-                pendingResolvers[event] = resolve;
+            return new Promise((resolve, reject) => {
+                pendingResolvers[event] = { resolve, reject };
             });
         }
     
@@ -127,32 +156,41 @@
             });
         }
         
-        
-        if (files == null) return;
         let error = false;
         uploadedSize = 0;
-        uploadedFiles = 0
+        uploadedFiles = 0;
+        uploadSpeed = 0;
         const chunkSize = 16 * 1024; // 16KB
+        const maxBuffered = 1024 * 1024; // 1MB backpressure cap
 
         startTime = performance.now();
         lastUpdateTime = startTime;
         lastUploadedSize = 0;
-        for (const file of files){
-            let offset = 0;
-            
-            socket.send(JSON.stringify({
-                event: EVENTS.UPLOAD_START, 
-                data:{
-                    name: file.name, 
-                    path: currentPath, 
-                    size: file.size
-                }
-                }) 
-            )
 
-            await waitForEvent(EVENTS.UPLOAD_START);
-            while (offset < file.size) {
-                try {
+        try {
+            for (const file of files){
+                let offset = 0;
+                
+                socket.send(JSON.stringify({
+                    event: EVENTS.UPLOAD_START, 
+                    data:{
+                        name: file.name, 
+                        path: encodedPath, 
+                        size: file.size
+                    }
+                }));
+
+                await waitForEvent(EVENTS.UPLOAD_START);
+                while (offset < file.size) {
+                    if (socket.readyState !== WebSocket.OPEN) {
+                        throw new Error("Connection closed");
+                    }
+                    while (socket.bufferedAmount > maxBuffered) {
+                        if (socket.readyState !== WebSocket.OPEN) {
+                            throw new Error("Connection closed");
+                        }
+                        await new Promise((r) => setTimeout(r, 10));
+                    }
                     const chunk = await readChunkAsArrayBuffer(file, offset, chunkSize);
                     socket.send(chunk);
                     offset += chunk.byteLength;
@@ -166,29 +204,29 @@
                         lastUpdateTime = now;
                         lastUploadedSize = uploadedSize;
                     }
-                } catch {
-                    error = true
-                    break; 
                 }
-            }
 
-            socket.send(JSON.stringify({
-                event: EVENTS.UPLOAD_COMPLETED, 
-                data: ""}) 
-            )
+                socket.send(JSON.stringify({
+                    event: EVENTS.UPLOAD_COMPLETED, 
+                    data: ""
+                }));
 
-            if (error) {
-                toast.error("Upload failed", {
-                    duration: 5000
-                })
-                break;
+                uploadedFiles += 1;
+                uploadSpeed = 0;
             }
-            uploadedFiles += 1;
+        } catch {
+            error = true;
+            toast.error("Upload failed", { duration: 5000 });
+        } finally {
             uploadSpeed = 0;
+            if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+                socket.close();
+            }
         }
-        toast.success("Uploaded", {
-            duration: 5000
-        })
+
+        if (!error) {
+            toast.success("Uploaded", { duration: 5000 });
+        }
         await getSources();
     }
 
@@ -200,7 +238,7 @@
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({relative_path: currentPath, name: newDirName})
+                body: JSON.stringify({relative_path: encodedPath, name: newDirName})
             });
 
             if (result.ok){
@@ -235,7 +273,7 @@
     }
 
     async function deleteSources(){
-        selectedSources.relative_path = currentPath;
+        selectedSources.relative_path = encodedPath;
         try {
             let result = await fetch(rootApi+"api/deleteSources", {
                 method: "POST",
@@ -245,9 +283,15 @@
                 body: JSON.stringify(selectedSources)
             });
 
-            toast.success("Deleted", {
-                duration: 5000
-            })
+            if (result.ok) {
+                toast.success("Deleted", {
+                    duration: 5000
+                })
+            } else {
+                toast.error("Could not delete sources", {
+                    duration: 5000
+                })
+            }
         } catch (error) {
             toast.error("Could not delete sources", {
                 duration: 5000
@@ -274,7 +318,7 @@
         form.action = rootApi + "api/zip";
         form.style.display = 'none';
         form.target = "_blank";
-        form.enctype = "text/plain";
+        form.enctype = "application/x-www-form-urlencoded";
         
         const input = document.createElement('input');
         input.name = 'data';
@@ -352,11 +396,11 @@
     }
 
     onMount(async () => {
-        await getSources();
         await checkAuth();
     })
 
     $effect(() => {
+        encodedPath;
         getSources();
     })
 
@@ -408,10 +452,10 @@
                 <p>{uploadedFiles}/{filesArray.length}</p>
                 <div class="flex gap-4">
                     <p>{(uploadSpeed / 1024 / 1024).toFixed(2)} MB/s</p>
-                    <p>{(uploadedSize/total_size * 100).toFixed(2)}%</p>
+                    <p>{(total_size > 0 ? (uploadedSize / total_size * 100) : (uploadedFiles === filesArray.length ? 100 : 0)).toFixed(2)}%</p>
                 </div>
             </div>
-            <Progress value={(uploadedSize/total_size * 100)} max={100} class="" />
+            <Progress value={total_size > 0 ? (uploadedSize / total_size * 100) : (uploadedFiles === filesArray.length ? 100 : 0)} max={100} class="" />
         {/if}
         
         <Button variant="secondary" onclick={startUpload}>Start</Button>
@@ -523,7 +567,7 @@
         <Breadcrumb.Root class="my-4">
             <Breadcrumb.List>
                 <Breadcrumb.Item>
-                    <Breadcrumb.Link href={"/"+breadcrumb.slice(0, breadcrumb.length-1).join("/")}><CircleChevronLeft/></Breadcrumb.Link>
+                    <Breadcrumb.Link href={"/"+breadcrumb.slice(0, -1).map(encodeURIComponent).join("/")}><CircleChevronLeft/></Breadcrumb.Link>
                 </Breadcrumb.Item>
                 
                 <Breadcrumb.Item>
@@ -532,7 +576,7 @@
                 
                 {#each breadcrumb as path, index}
                     <Breadcrumb.Item class="bg-primary-foreground px-2 py-0.5 rounded-sm">
-                        <Breadcrumb.Link class="text-md" href={"/"+breadcrumb.slice(0, index+1).join("/")}>{decodeURIComponent(path)}</Breadcrumb.Link>
+                        <Breadcrumb.Link class="text-md" href={"/"+breadcrumb.slice(0, index+1).map(encodeURIComponent).join("/")}>{path}</Breadcrumb.Link>
                     </Breadcrumb.Item>
                     
                 {/each}
@@ -553,7 +597,7 @@
                         {#if isSelect}
                             <input type="checkbox" name="path" value={dir.name} bind:group={selectedSources.dirs}>
                         {/if}
-                        <a href={encodeURIComponent(dir.name)} class="w-full break-words p-2 rounded-sm flex items-center justify-between gap-2 hover:bg-accent flex-wrap">
+                        <a href={"/" + (encodedPath ? encodedPath + "/" : "") + encodeURIComponent(dir.name)} class="w-full break-words p-2 rounded-sm flex items-center justify-between gap-2 hover:bg-accent flex-wrap">
                             <div class="flex items-center gap-2">
                                 <Folder class="shrink-0"/>
                                 <span>{dir.name}</span>
@@ -573,7 +617,7 @@
                         {#if isSelect}
                             <input type="checkbox" name="path" value={file.name} bind:group={selectedSources.files}>
                         {/if}
-                        <a href={rootUrl+encodeURIComponent(currentPath) + encodeURIComponent(encodeURIComponent(file.name))} target="_blank" class="w-full break-words p-2 rounded-sm flex items-center justify-between gap-2 hover:bg-accent flex-wrap">
+                        <a href={rootUrl + (encodedPath ? encodedPath + "/" : "") + encodeURIComponent(file.name)} target="_blank" class="w-full break-words p-2 rounded-sm flex items-center justify-between gap-2 hover:bg-accent flex-wrap">
                             <div class="flex items-center gap-2">
                                 <FileIcon class="shrink-0"/>
                                 <span>{file.name}</span>

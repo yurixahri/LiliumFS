@@ -47,7 +47,8 @@
 	onMount(async () => {
 		let isLocalhost: boolean;
 
-		if (typeof window !== 'undefined') isLocalhost = window.location.hostname === 'localhost';
+		if (typeof window !== 'undefined')
+			isLocalhost = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname);
 		else isLocalhost = false;
 
 		if (!isLocalhost) {

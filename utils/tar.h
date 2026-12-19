@@ -13,11 +13,13 @@
 #include <archive.h>
 #include <archive_entry.h>
 #include "utils/log.h"
+#include "utils/monitor.h"
 
 class tar_stream;
 
 struct tar_stream_state {
     QByteArray buffer;
+    qsizetype read_offset = 0;
 
     QMutex mutex;
     QWaitCondition can_write;
@@ -29,22 +31,32 @@ struct tar_stream_state {
 
     // only access this from the Qt/main thread.
     QPointer<tar_stream> stream;
+
+    qsizetype unreadSize() const {
+        return buffer.size() - read_offset;
+    }
 };
 
 class tar_stream : public QIODevice {
 public:
     std::shared_ptr<tar_stream_state> state;
+    quint64 transferId = 0;
 
-    tar_stream(QObject *parent = nullptr) : QIODevice(parent), state(std::make_shared<tar_stream_state>()) {
+    tar_stream(quint64 transferId = 0, QObject *parent = nullptr)
+        : QIODevice(parent), state(std::make_shared<tar_stream_state>()), transferId(transferId) {
         state->stream = this;
-        open(QIODevice::ReadOnly);
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
     }
 
     ~tar_stream() override {
-        QMutexLocker locker(&state->mutex);
-
-        state->canceled = true;
-        state->can_write.wakeAll();
+        {
+            QMutexLocker locker(&state->mutex);
+            state->canceled = true;
+            state->can_write.wakeAll();
+        }
+        if (transferId != 0) {
+            Monitor::instance().endTransfer(transferId);
+        }
     }
 
     bool isSequential() const override {
@@ -53,25 +65,42 @@ public:
 
     qint64 bytesAvailable() const override {
         QMutexLocker locker(&state->mutex);
-        return state->buffer.size() + QIODevice::bytesAvailable();
+        return state->unreadSize();
     }
 
     bool atEnd() const override {
         QMutexLocker locker(&state->mutex);
-        return state->finished && state->buffer.isEmpty();
+        return state->finished && state->unreadSize() == 0;
     }
 
     qint64 readData(char *data, qint64 max_len) override {
-        QMutexLocker locker(&state->mutex);
+        qint64 length = 0;
+        {
+            QMutexLocker locker(&state->mutex);
 
-        // never block the Qt/server thread.
-        if (state->buffer.isEmpty()) return 0;
+            // never block the Qt/server thread.
+            const qsizetype available = state->unreadSize();
+            if (available <= 0) return 0;
 
-        qint64 length = qMin<qint64>( max_len, state->buffer.size() );
-        memcpy( data, state->buffer.constData(), static_cast<size_t>(length) );
-        state->buffer.remove(0, length);
-        // wake archive worker if it was blocked by max_buffer.
-        state->can_write.wakeAll();
+            length = qMin<qint64>(max_len, available);
+            memcpy(data, state->buffer.constData() + state->read_offset, static_cast<size_t>(length));
+            state->read_offset += length;
+
+            if (state->read_offset == state->buffer.size()) {
+                state->buffer.clear();
+                state->read_offset = 0;
+            } else if (state->read_offset >= state->max_buffer / 2) {
+                state->buffer.remove(0, state->read_offset);
+                state->read_offset = 0;
+            }
+
+            // wake archive worker if it was blocked by max_buffer.
+            state->can_write.wakeAll();
+        }
+
+        if (transferId != 0 && length > 0) {
+            Monitor::instance().updateTransfer(transferId, length);
+        }
 
         return length;
     }
@@ -86,6 +115,22 @@ struct tar_archive_context {
     std::shared_ptr<tar_stream_state> state;
 };
 
+inline void finishTarStream(const std::shared_ptr<tar_stream_state> &state) {
+    bool canceled = false;
+    {
+        QMutexLocker locker(&state->mutex);
+        canceled = state->canceled;
+        state->finished = true;
+        state->can_write.wakeAll();
+    }
+
+    if (!canceled) {
+        QMetaObject::invokeMethod(qApp, [state]() {
+            if (state->stream) emit state->stream->readChannelFinished();
+        }, Qt::QueuedConnection);
+    }
+}
+
 static la_ssize_t archiveWriteCallback( archive *, void *client_data, const void *buffer, size_t length) {
     if (length == 0) return 0;
 
@@ -97,20 +142,22 @@ static la_ssize_t archiveWriteCallback( archive *, void *client_data, const void
     while (written < static_cast<qint64>(length)) {
         bool notify_ready = false;
 
-        QMutexLocker locker(&state->mutex);
+        {
+            QMutexLocker locker(&state->mutex);
 
-        while ( state->buffer.size() >= state->max_buffer && !state->canceled ) {
-            state->can_write.wait(&state->mutex);
+            while ( state->unreadSize() >= state->max_buffer && !state->canceled ) {
+                state->can_write.wait(&state->mutex);
+            }
+
+            if (state->canceled) return -1;
+
+            qsizetype available = state->max_buffer - state->unreadSize();
+            qsizetype amount = qMin<qsizetype>( available, static_cast<qsizetype>(length - written) );
+            // only need a new readyRead when transitioning from empty -> non-empty.
+            notify_ready = (state->unreadSize() == 0);
+            state->buffer.append( data + written, amount );
+            written += amount;
         }
-
-        if (state->canceled) return -1;
-
-        qsizetype available = state->max_buffer - state->buffer.size();
-        qsizetype amount = qMin<qsizetype>( available, static_cast<qsizetype>(length - written) );
-        // only need a new readyRead when transitioning from empty -> non-empty.
-        notify_ready = state->buffer.isEmpty();
-        state->buffer.append( data + written, amount );
-        written += amount;
 
         if (notify_ready) {
             QMetaObject::invokeMethod( qApp, [state]() { if (state->stream) emit state->stream->readyRead(); }, Qt::QueuedConnection );
@@ -120,49 +167,77 @@ static la_ssize_t archiveWriteCallback( archive *, void *client_data, const void
     return static_cast<la_ssize_t>(length);
 }
 
-int addArchiveEntry(archive* a, const QString& relative_path, const QString& absolute_path){
+inline int addArchiveEntry(archive* a, const QString& relative_path, const QString& absolute_path, const std::shared_ptr<tar_stream_state>& state){
+    {
+        QMutexLocker locker(&state->mutex);
+        if (state->canceled) return ARCHIVE_FATAL;
+    }
+
     QFileInfo info(absolute_path);
-    if (!info.exists()) {
-        // qDebug() << absolute_path;
-        return ARCHIVE_FATAL;
+    if (!info.exists() || info.isSymLink()) {
+        return ARCHIVE_OK;
     }
 
-    archive_entry* entry = archive_entry_new();
-    archive_entry_set_pathname_utf8(entry, relative_path.toUtf8());
-    archive_entry_set_size(entry, info.isFile() ? info.size() : 0);
-
-    archive_entry_set_filetype(entry, info.isDir() ? AE_IFDIR : AE_IFREG);
-    archive_entry_set_perm(entry, 0644);
-    archive_write_header(a, entry);
-
-    if (info.isFile()){
+    if (info.isFile()) {
         QFile file(absolute_path);
-        if (file.open(QIODevice::ReadOnly)) {
-            char buffer[65536];
-            while (!file.atEnd()) {
-                qint64 len = file.read(buffer, sizeof(buffer));
-                if (len > 0) {
-                    if (archive_write_data(a, buffer, static_cast<size_t>(len)) < ARCHIVE_OK){
-                        archive_entry_free(entry);
-                        return ARCHIVE_FATAL;
-                    }
-                }
-            }
+        if (!file.open(QIODevice::ReadOnly)) {
+            return ARCHIVE_OK;
         }
+
+        const qint64 fileSize = file.size();
+        archive_entry* entry = archive_entry_new();
+        archive_entry_set_pathname_utf8(entry, relative_path.toUtf8().constData());
+        archive_entry_set_size(entry, fileSize);
+        archive_entry_set_filetype(entry, AE_IFREG);
+        archive_entry_set_perm(entry, 0644);
+        archive_entry_set_mtime(entry, info.lastModified().toSecsSinceEpoch(), 0);
+
+        const int headerRes = archive_write_header(a, entry);
+        archive_entry_free(entry);
+        if (headerRes < ARCHIVE_OK) {
+            return (headerRes == ARCHIVE_FATAL) ? ARCHIVE_FATAL : ARCHIVE_OK;
+        }
+
+        qint64 remaining = fileSize;
+        char buffer[65536];
+        while (remaining > 0) {
+            const qint64 toRead = qMin<qint64>(sizeof(buffer), remaining);
+            const qint64 len = file.read(buffer, toRead);
+            if (len <= 0) {
+                return ARCHIVE_FATAL;
+            }
+            if (archive_write_data(a, buffer, static_cast<size_t>(len)) < ARCHIVE_OK) {
+                return ARCHIVE_FATAL;
+            }
+            remaining -= len;
+        }
+        return ARCHIVE_OK;
     }
 
-    archive_entry_free(entry);
+    if (info.isDir()) {
+        archive_entry* entry = archive_entry_new();
+        archive_entry_set_pathname_utf8(entry, relative_path.toUtf8().constData());
+        archive_entry_set_size(entry, 0);
+        archive_entry_set_filetype(entry, AE_IFDIR);
+        archive_entry_set_perm(entry, 0755);
+        archive_entry_set_mtime(entry, info.lastModified().toSecsSinceEpoch(), 0);
 
-    if (info.isDir()){
+        const int headerRes = archive_write_header(a, entry);
+        archive_entry_free(entry);
+        if (headerRes == ARCHIVE_FATAL) {
+            return ARCHIVE_FATAL;
+        }
+
         QDir dir(absolute_path);
         QFileInfoList subs = dir.entryInfoList(
                 QDir::Files |
                 QDir::Dirs |
-                QDir::NoDotAndDotDot);
+                QDir::NoDotAndDotDot |
+                QDir::NoSymLinks);
 
         for (const QFileInfo &sub : subs) {
             QString sub_relative = relative_path + "/" + sub.fileName();
-            if (addArchiveEntry(a, sub_relative, sub.absoluteFilePath()) == ARCHIVE_FATAL) return ARCHIVE_FATAL;
+            if (addArchiveEntry(a, sub_relative, sub.absoluteFilePath(), state) == ARCHIVE_FATAL) return ARCHIVE_FATAL;
         }
     }
     return ARCHIVE_OK;

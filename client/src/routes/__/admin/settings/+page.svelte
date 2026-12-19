@@ -5,9 +5,9 @@
 	import { onMount } from "svelte";
 	import { Toaster } from "svelte-sonner";
 
-    let settings = {
+    let settings = $state({
         port: 0,
-    };
+    });
 
     let changingSettings = $state({
         port: 0,
@@ -15,8 +15,9 @@
     async function getSettings(){
         try {
             let result = await fetch(rootApi + "admin/api/getSettings");
-            settings = await result.json();
-           changingSettings = settings;
+            const data = await result.json();
+            settings = { ...data };
+            changingSettings = { ...data };
         } catch (error) {
             
         }
@@ -24,18 +25,24 @@
 
     async function changeSettings() {
         try{
+            const payload = { ...changingSettings, port: Number(changingSettings.port) };
             let result = await fetch(rootApi + "admin/api/changeSettings", {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
                 },
-                body: JSON.stringify(changingSettings),
+                body: JSON.stringify(payload),
             })
 
             if (result.ok){
-                if (changingSettings.port != settings.port) {
+                if (payload.port != settings.port) {
+                    settings = { ...payload };
                     alert("Port changed, please change the port in url or in your reverse proxy config");
+                    return;
                 }
+            } else {
+                const message = await result.text();
+                alert(message || "Failed to change settings");
             }
             await getSettings();
         }catch(error){

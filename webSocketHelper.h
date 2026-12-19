@@ -9,12 +9,19 @@
 #include <QFile>
 #include "utils/stringUtils.h"
 #include "utils/config.h"
+#include "utils/auth.h"
+#include "utils/monitor.h"
+#include "functions/sources.h"
 #include "fs.h"
 
 struct uploadFile {
     QFile file;
     qint64 expectedSize = 0;
     qint64 receivedSize = 0;
+    quint64 transferId = 0;
+    QString fileName;
+    QString clientIp;
+    QString username;
 };
 
 extern QHash<QWebSocket*, uploadFile*> uploads;

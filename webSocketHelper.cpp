@@ -45,12 +45,18 @@ void onEvent(QWebSocket *ws, const uint8_t &event, const QJsonValue &data) {
         case EVENTS::UPLOAD_COMPLETED :
             removeUpload(ws);
             break;
+        case WS_CLEAR_LOGS :
+            if (Monitor::instance().isAdminSocket(ws)) {
+                Monitor::instance().clearLogs();
+            }
+            break;
         default:
             break;
     }
 };
 
-QString makeUniqueName(const QString &path, QString &fileName){
+QString makeUniqueName(const QString &path, const QString &originalName){
+    QString fileName = originalName;
     QString base = QFileInfo(fileName).completeBaseName();
     QString ext  = QFileInfo(fileName).suffix().isEmpty() ? "" : "."+QFileInfo(fileName).suffix();
     uint64_t counter = 1;
@@ -63,49 +69,32 @@ QString makeUniqueName(const QString &path, QString &fileName){
 }
 
 void uploadStart(QWebSocket *ws, const QJsonValue &data){
-    QReadLocker locker(&config.lock);
-
     QJsonObject object = data.toObject();
     if (!uploads.contains(ws)){
-        bool is_exist = false;
-        QString fileName = object.value("name").toString();
+        QString fileName = object.value("name").toString().trimmed();
         QString relative_path = QUrl::fromPercentEncoding(object.value("path").toString().toUtf8());
-        QStringList path = relative_path.split("/");
-        for (auto &dir : config.dirs){
-            if (path[0] == dir.name){
-                path[0] = dir.src;
-                is_exist = true;
-                break;
-            }
-        }
 
-        if (!is_exist){
-            for (auto &vd : config.vds) {
-                if (path[0] == vd.name){
-                    for (auto &dir : vd.dirs){
-                        if (path[1] == dir.name){
-                            path[1] = dir.src;
-                            is_exist = true;
-                            path.removeFirst();
-                            break;
-                        }
-                    }
-                }
-                if (is_exist) break;
-            }
-        }
-
-
-        if (!is_exist){
+        if (!isSafeRelativeSegment(fileName)) {
             emitEvent(ws, EVENTS::UPLOAD_ERROR, QJsonValue::Null);
             return;
         }
-        QString absolute_path = path.join("/");
 
-        fileName = makeUniqueName(absolute_path, fileName);
+        const QString username = getWebSocketUsername(ws);
+        const ResolvedTarget target = resolvePath(relative_path, username);
+        if (target.kind != TargetKind::RealDir || !target.canUpload) {
+            emitEvent(ws, EVENTS::UPLOAD_ERROR, QJsonValue::Null);
+            return;
+        }
+
+        fileName = makeUniqueName(target.realPath, fileName);
+        auto fullPath = resolveSafeUnderRoot(target.realPath, fileName);
+        if (!fullPath) {
+            emitEvent(ws, EVENTS::UPLOAD_ERROR, QJsonValue::Null);
+            return;
+        }
 
         struct uploadFile *file = new uploadFile();
-        file->file.setFileName(absolute_path+"/"+fileName);
+        file->file.setFileName(*fullPath);
         if (!file->file.open(QIODevice::WriteOnly)) {
             emitEvent(ws, EVENTS::UPLOAD_ERROR, QJsonValue::Null);
             delete file;
@@ -113,6 +102,11 @@ void uploadStart(QWebSocket *ws, const QJsonValue &data){
         }
         file->expectedSize = object.value("size").toInteger();
         file->receivedSize = 0;
+        file->fileName = fileName;
+        file->clientIp = getWebSocketClientIp(ws);
+        file->username = username;
+        file->transferId = Monitor::instance().startTransfer("upload", fileName, file->clientIp, username, file->expectedSize);
+        Monitor::instance().addActionLog("UPLOAD", username, file->clientIp, relative_path + "/" + fileName);
         uploads.insert(ws, file);
 
         emitEvent(ws, EVENTS::UPLOAD_START);
@@ -122,9 +116,11 @@ void uploadStart(QWebSocket *ws, const QJsonValue &data){
 void removeUpload(QWebSocket *ws){
     auto *file = uploads.take(ws);
     if (file) {
+        Monitor::instance().endTransfer(file->transferId);
         file->file.close();
         if (file->receivedSize < file->expectedSize){
             file->file.remove();
+            Monitor::instance().addActionLog("UPLOAD_ABORTED", file->username, file->clientIp, file->fileName);
         }
         delete file;
     }

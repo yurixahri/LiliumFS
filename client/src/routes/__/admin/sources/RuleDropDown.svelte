@@ -6,6 +6,7 @@
 
     let {  value = $bindable(), accounts, label} = $props()
     let defaultAccessGroup = ["Anyone", "No one", "Any account"];
+    const uid = $derived(label.toLowerCase().replace(/[^a-z0-9]+/g, '-'));
 </script>
 
 <DropdownMenu.Root>
@@ -21,8 +22,8 @@
                 {#each defaultAccessGroup as who}
                 <DropdownMenu.Item class="px-1 py-0">
                     
-                    <RadioGroup.Item value={who} id={who} class=""/>
-                    <Label for={who} class="flex-1 py-1.5">{who}</Label>
+                    <RadioGroup.Item value={who} id={`${uid}-${who}`} class=""/>
+                    <Label for={`${uid}-${who}`} class="flex-1 py-1.5">{who}</Label>
                     
                 </DropdownMenu.Item>
                 {/each}
@@ -34,8 +35,8 @@
             <div class="flex flex-col gap-1">
                 {#each accounts as account}
                     <div class="custom-checkbox-container">
-                        <input type="checkbox" id={account.username} value={account.username} bind:group={value} />    
-                        <label for={account.username}>{account.username}</label>
+                        <input type="checkbox" id={`${uid}-user-${account.username}`} value={account.username} bind:group={value} />    
+                        <label for={`${uid}-user-${account.username}`}>{account.username}</label>
                     </div>
                 {/each}
             </div>

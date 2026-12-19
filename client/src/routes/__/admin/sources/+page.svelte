@@ -150,9 +150,13 @@
      * vd root
      */
     let newVirtualRootName = $state("");
-    //let selectedVirtualRootName = $state("");
+    let selectedVirtualRootName = $state("");
     let isOpenAddVirtualRoot = $state(false);
     let isOpenAddVirtualChild = $state(false);
+    function openAddVirtualChild(vd_name: string){
+        selectedVirtualRootName = vd_name;
+        isOpenAddVirtualChild = true;
+    }
     async function addVirtualRoot(){
         try {
             let result = await fetch(rootApi+"admin/api/addVirtualRoot", {
@@ -268,7 +272,7 @@
                 duration: 5000
             })
         }
-        isOpenDeleteVirtualChild = false;
+        isOpenDeleteVirtualRoot = false;
         await getSources();
     }
 
@@ -395,7 +399,7 @@
                 <RuleDropDown label="Who can see" accounts={accounts} bind:value={changingSource.can_see}></RuleDropDown>
                 <RuleDropDown label="Who can download" accounts={accounts} bind:value={changingSource.can_download}></RuleDropDown>
             </div>
-            {#if changingSource.can_upload && changingSource.can_delete}    
+            {#if changingSource.type === "dir"}    
             <div class="flex justify-between mt-5">
                 <RuleDropDown label="Who can upload" accounts={accounts} bind:value={changingSource.can_upload}></RuleDropDown>
                 <RuleDropDown label="Who can delete" accounts={accounts} bind:value={changingSource.can_delete}></RuleDropDown>
@@ -460,7 +464,7 @@
                 <RuleDropDown label="Who can see" accounts={accounts} bind:value={changingVirtualChild.can_see}></RuleDropDown>
                 <RuleDropDown label="Who can download" accounts={accounts} bind:value={changingVirtualChild.can_download}></RuleDropDown>
             </div>
-            {#if changingVirtualChild.can_upload && changingVirtualChild.can_delete}    
+            {#if changingVirtualChild.type === "dir"}    
             <div class="flex justify-between mt-5">
                 <RuleDropDown label="Who can upload" accounts={accounts} bind:value={changingVirtualChild.can_upload}></RuleDropDown>
                 <RuleDropDown label="Who can delete" accounts={accounts} bind:value={changingVirtualChild.can_delete}></RuleDropDown>
@@ -470,6 +474,12 @@
                 <Button variant="secondary" disabled={JSON.stringify(initChangeVirtualChild) === JSON.stringify(changingVirtualChild)} onclick={async ()=>{await changeVirtualChild()}}>Save</Button>
             </div>
         </div>
+      </Dialog.Content>
+    </Dialog.Root>
+
+    <Dialog.Root bind:open={isOpenAddVirtualChild}>
+      <Dialog.Content class="h-3/4">
+        <Add afterAdd={afterAdd} is_vd={true} vd_name={selectedVirtualRootName}/>
       </Dialog.Content>
     </Dialog.Root>
 
@@ -587,16 +597,7 @@
                         </DropdownMenu.Trigger>
                         <DropdownMenu.Content align="start">
                             <DropdownMenu.Group>
-                                <DropdownMenu.Item onSelect={(e)=>{e.preventDefault()}}>
-                                    <Dialog.Root bind:open={isOpenAddVirtualChild}>
-                                        <Dialog.Trigger>
-                                            Add Sources
-                                        </Dialog.Trigger>
-                                        <Dialog.Content class="h-3/4">
-                                            <Add afterAdd={afterAdd} is_vd={true} vd_name={vd.name}/>
-                                        </Dialog.Content>
-                                    </Dialog.Root>
-                                </DropdownMenu.Item>
+                                <DropdownMenu.Item onclick={()=>{openAddVirtualChild(vd.name)}}>Add Sources</DropdownMenu.Item>
                                 <DropdownMenu.Item onclick={()=>{openChangeVirtualRoot(vd)}}>Change</DropdownMenu.Item>
                                 <DropdownMenu.Item onclick={()=>{openDeleteVirtualRoot(vd.name)}}>Delete</DropdownMenu.Item>
                             </DropdownMenu.Group>

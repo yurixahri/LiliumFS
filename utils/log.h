@@ -1,6 +1,7 @@
 #ifndef LOG_H
 #define LOG_H
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QDateTime>
 #include <utils/stringUtils.h>

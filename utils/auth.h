@@ -5,8 +5,7 @@
 #include <QStringList>
 #include <QNetworkCookie>
 #include <QHttpServerRequest>
-#include <QCoroTask>
-#include <QCoroCore>
+#include <QTimer>
 #include "utils/config.h"
 #include "utils/qtbcrypt.h"
 #include "httpHelper.h"
@@ -17,48 +16,103 @@ typedef struct{
     QDateTime initTime;
 } session;
 
-static QList<session> sessions;
+inline QList<session> sessions;
+inline QMutex sessionsMutex;
 
-const QString hashing(const QString &string){
-    QString hashed = QtBCrypt::hashPassword(string, config.encryption_key);
+inline const QString hashing(const QString &string){
+    QString key;
+    {
+        QMutexLocker locker(&config.mutex);
+        key = config.encryption_key;
+    }
+    QString hashed = QtBCrypt::hashPassword(string, key);
     return hashed;
 }
 
-const QString generateSessionId(const QString &username){
-    for (const auto &session : sessions){
-        if (session.username == username) return session.id;
+inline const QString generateSessionId(const QString &username){
+    {
+        QMutexLocker locker(&sessionsMutex);
+        for (const auto &s : sessions){
+            if (s.username == username) return s.id;
+        }
     }
 
-    QString combined_string = username + generateRandomString(QRandomGenerator::global()->bounded(100u, 200u));
+    QByteArray token(32, Qt::Uninitialized);
+    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32 *>(token.data()), token.size() / sizeof(quint32));
+    QString id = QString::fromLatin1(token.toHex());
+
+    QMutexLocker locker(&sessionsMutex);
+    for (const auto &s : sessions){
+        if (s.username == username) return s.id;
+    }
+
     session newSession;
-    QString hashed = hashing(combined_string);
-    newSession.id = hashed;
+    newSession.id = id;
     newSession.username = username;
     newSession.initTime = QDateTime::currentDateTime();
     sessions.append(newSession);
-    return hashed;
+    return id;
 }
 
-// const QString decryptAuth(const QString &string){
-//     SimpleCrypt crypt(config["encryption_key"].toInteger());
-//     return crypt.decryptToString(string);
-// }
+inline void removeSession(const QString &id){
+    QMutexLocker locker(&sessionsMutex);
+    sessions.removeIf([&](const session &s){
+        return s.id == id;
+    });
+}
 
-bool isAuthValid(const QString &id){
+inline void removeUserSessions(const QString &username){
+    QMutexLocker locker(&sessionsMutex);
+    sessions.removeIf([&](const session &s){
+        return s.username == username;
+    });
+}
+
+inline bool isAuthValid(const QString &id){
+    QMutexLocker locker(&sessionsMutex);
     for (const auto &session : sessions){
         if (session.id == id) return true;
     }
     return false;
 }
 
-QString getSessionUsername(const QString &id){
+inline QString getSessionUsername(const QString &id){
+    QMutexLocker locker(&sessionsMutex);
     for (const auto &session : sessions){
         if (session.id == id) return session.username;
     }
     return "";
 }
 
-bool isAuthValid(const QString &username, const QString &password){
+inline QString getRequestUsername(const QHttpServerRequest &request){
+    if (auto id = getAuthCookie(request); id && isAuthValid(*id)) {
+        return getSessionUsername(*id);
+    }
+    return "";
+}
+
+inline QString getWebSocketUsername(const QWebSocket *ws){
+    if (!ws) return "";
+    const QByteArray cookieHeader = ws->request().rawHeader("Cookie");
+    if (cookieHeader.isEmpty()) return "";
+    const QList<QByteArray> pairs = cookieHeader.split(';');
+    for (const QByteArray &pair : pairs) {
+        const QByteArray trimmed = pair.trimmed();
+        const int eqPos = trimmed.indexOf('=');
+        if (eqPos <= 0) continue;
+        if (trimmed.left(eqPos).trimmed() == "sessionId") {
+            const QString id = QString::fromUtf8(trimmed.mid(eqPos + 1).trimmed());
+            if (!id.isEmpty() && isAuthValid(id)) {
+                return getSessionUsername(id);
+            }
+            break;
+        }
+    }
+    return "";
+}
+
+inline bool isAuthValid(const QString &username, const QString &password){
+    QMutexLocker locker(&config.mutex);
     for (auto &account : config.accounts) {
         if (account.username == username &&
             account.password == password){
@@ -68,21 +122,21 @@ bool isAuthValid(const QString &username, const QString &password){
     return false;
 }
 
-bool isAdmin(const QString &id){
-    for (const auto &session : sessions){
-        if (session.id == id){
-            for (auto &account : config.accounts) {
-                if (account.username == session.username &&
-                    account.is_admin){
-                    return true;
-                }
-            }
+inline bool isAdmin(const QString &id){
+    QString username = getSessionUsername(id);
+    if (username.isEmpty()) return false;
+
+    QMutexLocker locker(&config.mutex);
+    for (auto &account : config.accounts) {
+        if (account.username == username &&
+            account.is_admin){
+            return true;
         }
     }
     return false;
 }
 
-bool isAuthorized(const QHttpServerRequest &request){
+inline bool isAuthorized(const QHttpServerRequest &request){
     auto id = getAuthCookie(request);
     if (!id)
         return false;
@@ -94,35 +148,63 @@ bool isAuthorized(const QHttpServerRequest &request){
     return false;
 }
 
-const QByteArray setAuth(const QString &sessionId){
+inline bool isDirectLocalhost(const QHttpServerRequest &request){
+    if (!request.remoteAddress().isLoopback())
+        return false;
+
+    const auto &headers = request.headers();
+    if (headers.contains("X-Forwarded-For") ||
+        headers.contains("X-Real-IP") ||
+        headers.contains("Forwarded") ||
+        headers.contains("X-Forwarded-Host") ||
+        headers.contains("X-Forwarded-Proto")) {
+        return false;
+    }
+
+    QString host = QString::fromUtf8(headers.value(QHttpHeaders::WellKnownHeader::Host)).trimmed().toLower();
+    if (host.startsWith('[')) {
+        const qsizetype closeBracket = host.indexOf(']');
+        if (closeBracket == -1) return false;
+        host = host.left(closeBracket + 1);
+    } else {
+        const qsizetype colon = host.indexOf(':');
+        if (colon != -1) host = host.left(colon);
+    }
+
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
+
+inline bool canAccessAdmin(const QHttpServerRequest &request){
+    return isDirectLocalhost(request) || isAuthorized(request);
+}
+
+inline const QByteArray setAuth(const QString &sessionId){
     QNetworkCookie cookie("sessionId", sessionId.toUtf8());
     cookie.setPath("/");
     cookie.setExpirationDate(QDateTime::currentDateTime().addDays(3));
-    //cookie.setHttpOnly(true);
-    QByteArray clearCookieHeader = cookie.toRawForm();
-    return clearCookieHeader;
+    cookie.setHttpOnly(true);
+    return cookie.toRawForm();
 }
 
-const QByteArray clearAuth(){
+inline const QByteArray clearAuth(){
     QNetworkCookie cookie("sessionId", "");
     cookie.setPath("/");
     cookie.setExpirationDate(QDateTime::fromSecsSinceEpoch(0));
-    //cookie.setHttpOnly(true);
-    QByteArray clearCookieHeader = cookie.toRawForm();
-    return clearCookieHeader;
+    cookie.setHttpOnly(true);
+    return cookie.toRawForm();
 }
 
-QCoro::Task<> checkSessions() {
-    uint32_t expire_time = 3*24*60*60; // 3 days
-    std::chrono::seconds await_time(60*60);
-    while (true) {
-        QDateTime current_time = QDateTime::currentDateTime();
+inline void checkSessions() {
+    constexpr qint64 expire_time = 3 * 24 * 60 * 60; // 3 days
+    auto *timer = new QTimer(qApp);
+    QObject::connect(timer, &QTimer::timeout, qApp, [expire_time]() {
+        const QDateTime current_time = QDateTime::currentDateTime();
+        QMutexLocker locker(&sessionsMutex);
         sessions.removeIf([&](const session &s){
             return s.initTime.secsTo(current_time) >= expire_time;
         });
-
-        co_await QCoro::sleepFor(await_time);
-    }
+    });
+    timer->start(60 * 60 * 1000); // 1 hour
 }
 
 

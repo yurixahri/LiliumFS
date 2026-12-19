@@ -34,12 +34,17 @@
     async function getDirContents() {
         isFetching = true;
         emptySelected();
-        const _path = currentDrive + "/" +path.join("/");
+        const encodedSubPath = path.map(encodeURIComponent).join("/");
+        const _path = currentDrive + "/" + encodedSubPath;
         
         try{
             const result = await fetch(rootApi+"admin/api/getDirectoryContents/" + _path)
-            dirContents = await result.json();
-            fetchSuccess = true;
+            if (!result.ok) {
+                fetchSuccess = false;
+            } else {
+                dirContents = await result.json();
+                fetchSuccess = true;
+            }
         }catch(e){
             
             fetchSuccess = false;

@@ -9,13 +9,15 @@
 #include "utils/config.h"
 #include "fs.h"
 
-bool canAccessSource(const QString &username, QVariant &permission_mode){
+inline bool canAccessSource(const QString &username, const QVariant &permission_mode){
+    QMutexLocker locker(&config.mutex);
     QStringList accounts;
     if (permission_mode.typeId() == QMetaType::QString){
         QString available = permission_mode.toString();
         if (available == "Anyone"){
             return true;
         }else if (available == "Any account"){
+            if (username.isEmpty()) return false;
             for (const auto &account : config.accounts) {
                 accounts.push_back(account.username);
             }
@@ -23,6 +25,7 @@ bool canAccessSource(const QString &username, QVariant &permission_mode){
             return false;
         }
     }else if(permission_mode.typeId() == QMetaType::QVariantList){
+        if (username.isEmpty()) return false;
         accounts = permission_mode.toStringList();
     }
 
@@ -33,18 +36,206 @@ bool canAccessSource(const QString &username, QVariant &permission_mode){
     return false;
 }
 
-void removeAccountAccessSource(const QString &username, QVariant &permission_mode){
+inline void removeAccountAccessSource(const QString &username, QVariant &permission_mode){
     if (permission_mode.typeId() == QMetaType::QVariantList){
         QStringList accounts = permission_mode.toStringList();
-        accounts.removeIf([&](const QString account){
+        accounts.removeIf([&](const QString &account){
             return account == username;
         });
         permission_mode = accounts;
     }
 }
 
-QHttpServerResponse addSources(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline bool isSafeRelativeSegment(const QString &segment) {
+    if (segment.isEmpty() || segment == "." || segment == "..") return false;
+    if (segment.contains('/') || segment.contains('\\') || segment.contains(QChar('\0'))) return false;
+    return true;
+}
+
+inline std::optional<QString> resolveSafeUnderRoot(const QString &rootDir, const QString &relativePath) {
+    QString normalized = relativePath;
+    normalized.replace('\\', '/');
+    while (normalized.startsWith('/')) normalized.remove(0, 1);
+    while (normalized.endsWith('/')) normalized.chop(1);
+
+    QStringList segments;
+    if (!normalized.isEmpty()) {
+        segments = normalized.split('/', Qt::SkipEmptyParts);
+        for (const QString &seg : segments) {
+            if (!isSafeRelativeSegment(seg)) return std::nullopt;
+        }
+    }
+
+    QString base = rootDir;
+    base.replace('\\', '/');
+    if (base.size() == 2 && base[1] == ':') base += '/'; // Windows drive root "D:" -> "D:/"
+
+    const QString baseCanonical = QFileInfo(base).canonicalFilePath();
+    if (baseCanonical.isEmpty()) return std::nullopt;
+
+    QString target = segments.isEmpty() ? baseCanonical : (baseCanonical + "/" + segments.join("/"));
+    target = QDir::cleanPath(target);
+
+    QFileInfo targetInfo(target);
+    const QString checkPath = targetInfo.exists() ? targetInfo.canonicalFilePath() : target;
+    if (checkPath.isEmpty()) return std::nullopt;
+
+    QString basePrefix = baseCanonical;
+    if (!basePrefix.endsWith('/')) basePrefix += '/';
+
+#ifdef Q_OS_WIN
+    const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    if (checkPath.compare(baseCanonical, cs) != 0 && !checkPath.startsWith(basePrefix, cs)) {
+        return std::nullopt;
+    }
+    return target;
+}
+
+enum class TargetKind {
+    NotFound,
+    Root,
+    VirtualDir,
+    RealDir,
+    RealFile
+};
+
+struct ResolvedTarget {
+    TargetKind kind = TargetKind::NotFound;
+    QString realPath;
+    QString rootSrc;
+    QString vdName;
+    bool canSee = false;
+    bool canDownload = false;
+    bool canUpload = false;
+    bool canDelete = false;
+};
+
+inline ResolvedTarget resolvePath(const QString &rawRelativePath, const QString &username) {
+    QMutexLocker locker(&config.mutex);
+
+    QString relativePath = rawRelativePath;
+    relativePath.replace('\\', '/');
+    while (relativePath.startsWith('/')) relativePath.remove(0, 1);
+    while (relativePath.endsWith('/')) relativePath.chop(1);
+
+    if (relativePath.isEmpty()) {
+        ResolvedTarget root;
+        root.kind = TargetKind::Root;
+        root.canSee = true;
+        return root;
+    }
+
+    const QStringList segments = relativePath.split('/', Qt::SkipEmptyParts);
+    for (const QString &seg : segments) {
+        if (!isSafeRelativeSegment(seg)) {
+            return {};
+        }
+    }
+
+    auto resolveFromDir = [&](const directory_t &dir, const QStringList &rest) -> ResolvedTarget {
+        auto safePath = resolveSafeUnderRoot(dir.src, rest.join('/'));
+        if (!safePath || !isPathExist(*safePath)) {
+            return {};
+        }
+        ResolvedTarget res;
+        res.kind = isFile(*safePath) ? TargetKind::RealFile : TargetKind::RealDir;
+        res.realPath = *safePath;
+        res.rootSrc = dir.src;
+        res.canSee = canAccessSource(username, dir.can_see);
+        res.canDownload = canAccessSource(username, dir.can_download);
+        res.canUpload = canAccessSource(username, dir.can_upload);
+        res.canDelete = canAccessSource(username, dir.can_delete);
+        return res;
+    };
+
+    for (const auto &dir : config.dirs) {
+        if (segments[0] == dir.name) {
+            return resolveFromDir(dir, segments.mid(1));
+        }
+    }
+
+    if (segments.size() == 1) {
+        for (const auto &file : config.files) {
+            if (segments[0] == file.name) {
+                ResolvedTarget res;
+                res.kind = TargetKind::RealFile;
+                res.realPath = file.src;
+                res.rootSrc = file.src;
+                res.canSee = canAccessSource(username, file.can_see);
+                res.canDownload = canAccessSource(username, file.can_download);
+                return res;
+            }
+        }
+    }
+
+    for (const auto &vd : config.vds) {
+        if (segments[0] == vd.name) {
+            if (segments.size() == 1) {
+                ResolvedTarget res;
+                res.kind = TargetKind::VirtualDir;
+                res.vdName = vd.name;
+                res.canSee = canAccessSource(username, vd.can_see);
+                res.canDownload = canAccessSource(username, vd.can_download);
+                return res;
+            }
+
+            for (const auto &dir : vd.dirs) {
+                if (segments[1] == dir.name) {
+                    return resolveFromDir(dir, segments.mid(2));
+                }
+            }
+
+            if (segments.size() == 2) {
+                for (const auto &file : vd.files) {
+                    if (segments[1] == file.name) {
+                        ResolvedTarget res;
+                        res.kind = TargetKind::RealFile;
+                        res.realPath = file.src;
+                        res.rootSrc = file.src;
+                        res.canSee = canAccessSource(username, file.can_see);
+                        res.canDownload = canAccessSource(username, file.can_download);
+                        return res;
+                    }
+                }
+            }
+            return {};
+        }
+    }
+
+    return {};
+}
+
+inline QString makeUniqueAlias(const QString &baseName, const QSet<QString> &existingNames) {
+    QString candidate = baseName;
+    if (!existingNames.contains(candidate)) return candidate;
+    uint64_t counter = 1;
+    while (existingNames.contains(candidate)) {
+        candidate = QString("%1 (duplicated %2)").arg(baseName).arg(counter);
+        counter++;
+    }
+    return candidate;
+}
+
+inline QSet<QString> collectRootAliasNames() {
+    QSet<QString> names;
+    for (const auto &d : config.dirs) names.insert(d.name);
+    for (const auto &f : config.files) names.insert(f.name);
+    for (const auto &v : config.vds) names.insert(v.name);
+    return names;
+}
+
+inline QSet<QString> collectVdAliasNames(const vd_t &vd) {
+    QSet<QString> names;
+    for (const auto &d : vd.dirs) names.insert(d.name);
+    for (const auto &f : vd.files) names.insert(f.name);
+    return names;
+}
+
+inline QHttpServerResponse addSources(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -59,43 +250,26 @@ QHttpServerResponse addSources(const QHttpServerRequest &request){
     QJsonObject body = doc.object();
     QJsonArray req_dirs = body["dirs"].toArray();
     QJsonArray req_files = body["files"].toArray();
-    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])"); // source name (alias) will work fine with these characters, i just put here just in case i need.
+    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])");
 
     for (const auto &req_dir: req_dirs){
+        const QString req_src = req_dir.toObject().value("src").toString();
         bool exist = false;
 
         for (auto &dir : config.dirs){
-            if (req_dir.toObject().value("src").toString() == dir.src){
+            if (req_src == dir.src){
                 exist = true;
                 break;
             }
         }
         if (!exist){
-            QString name = req_dir.toObject().value("name").toString().replace(invalid, "");
+            QString name = req_dir.toObject().value("name").toString().replace(invalid, "").trimmed();
             if (name.isEmpty()) name = "auto_name";
-	    for (auto &dir : config.dirs){
-                if (name == dir.name){
-                    name += " (duplicated)";
-                    break;
-                }
-            }
-
-            for (auto &file : config.files){
-                if (name == file.name){
-                    name += " (duplicated)";
-                    break;
-                }
-            }
-
-            for (auto &vd : config.vds){
-                if (name == vd.name){
-                    name += " (duplicated)";
-                }
-            }
+            name = makeUniqueAlias(name, collectRootAliasNames());
 
             directory_t dir;
             dir.name = name;
-            dir.src = req_dir.toObject().value("src").toString();
+            dir.src = req_src;
             dir.can_see = "Anyone";
             dir.can_download = "Anyone";
             dir.can_upload= "No one";
@@ -105,40 +279,23 @@ QHttpServerResponse addSources(const QHttpServerRequest &request){
     }
 
     for (const auto &req_file : req_files){
+        const QString req_src = req_file.toObject().value("src").toString();
         bool exist = false;
 
         for (auto &file : config.files){
-            if (req_file == file.src){
+            if (req_src == file.src){
                 exist = true;
                 break;
             }
         }
         if (!exist){
-            QString name = req_file.toObject().value("name").toString().replace(invalid, "");
+            QString name = req_file.toObject().value("name").toString().replace(invalid, "").trimmed();
             if (name.isEmpty()) name = "auto_name";
-	    for (auto &dir : config.dirs){
-                if (name == dir.name){
-                    name += " (duplicated)";
-                    break;
-                }
-            }
-
-            for (auto &file : config.files){
-                if (name == file.name){
-                    name += " (duplicated)";
-                    break;
-                }
-            }
-
-            for (auto &vd : config.vds){
-                if (name == vd.name){
-                    name += " (duplicated)";
-                }
-            }
+            name = makeUniqueAlias(name, collectRootAliasNames());
 
             file_t file;
             file.name = name;
-            file.src = req_file.toObject().value("src").toString();
+            file.src = req_src;
             file.can_see = "Anyone";
             file.can_download = "Anyone";
             config.files.push_back(file);
@@ -149,8 +306,8 @@ QHttpServerResponse addSources(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse changeSource(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse changeSource(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -221,8 +378,8 @@ QHttpServerResponse changeSource(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse deleteSource(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse deleteSource(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -255,8 +412,8 @@ QHttpServerResponse deleteSource(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse getSources(){
-    QReadLocker locker(&config.lock);
+inline QHttpServerResponse getSources(){
+    QMutexLocker locker(&config.mutex);
 
     QVariantMap root;
 
@@ -273,14 +430,12 @@ QHttpServerResponse getSources(){
     root["vds"] = vds;
 
     QJsonDocument doc = QJsonDocument::fromVariant(root);
-    QHttpServerResponse response("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
-    response.setHeaders(createHeaders(.cache = false));
-    return response;
+    return QHttpServerResponse("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse getDirectoryContents(const QUrl &url){
+inline QHttpServerResponse getDirectoryContents(const QUrl &url){
     // this require to use toString() instead of path() because windows directory contains : at drive name, path() will strip that when parsing the url.
-    QString path =  url.toString();
+    QString path = QUrl::fromPercentEncoding(url.toString().toUtf8());
 
     #if defined(_WIN32)
 	// nothing here
@@ -312,12 +467,10 @@ QHttpServerResponse getDirectoryContents(const QUrl &url){
     }
     list["files"] = container;
     QJsonDocument doc(list);
-    QHttpServerResponse response("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
-    response.setHeaders(createHeaders(.cache = false));
-    return response;
+    return QHttpServerResponse("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse getDrives(){
+inline QHttpServerResponse getDrives(){
     QStringList drives = getMountedVolumes();
     QJsonArray array;
     for (auto &drive : drives){
@@ -327,13 +480,11 @@ QHttpServerResponse getDrives(){
         array.append(drive);
     }
     QJsonDocument doc(array);
-    QHttpServerResponse response("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
-    response.setHeaders(createHeaders(.cache = false));
-    return response;
+    return QHttpServerResponse("application/json; charset=utf-8", doc.toJson(QJsonDocument::Compact), QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse addVirtualDirectory(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse addVirtualDirectory(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -346,26 +497,13 @@ QHttpServerResponse addVirtualDirectory(const QHttpServerRequest &request){
     }
 
     QJsonObject body = doc.object();
-    QString name = body["name"].toString();
-    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])"); // source name (alias) will work fine with these characters, i just put here just in case i need.
-
-    for (auto &dir : config.dirs){
-        if (name == dir.name){
-            name += " (duplicated)";
-        }
+    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])");
+    QString name = body["name"].toString().replace(invalid, "").trimmed();
+    if (name.isEmpty()) {
+        return sendStatus("Name is empty", QHttpServerResponder::StatusCode::BadRequest);
     }
 
-    for (auto &file : config.files){
-        if (name == file.name){
-            name += " (duplicated)";
-        }
-    }
-
-    for (auto &vd : config.vds){
-        if (name == vd.name){
-            name += " (duplicated)";
-        }
-    }
+    name = makeUniqueAlias(name, collectRootAliasNames());
 
     vd_t vd;
     vd.name = name;
@@ -377,8 +515,8 @@ QHttpServerResponse addVirtualDirectory(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse addVirtualChild(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse addVirtualChild(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -394,41 +532,28 @@ QHttpServerResponse addVirtualChild(const QHttpServerRequest &request){
     QString name = body["name"].toString();
     QJsonArray req_dirs = body["dirs"].toArray();
     QJsonArray req_files = body["files"].toArray();
-    // QJsonArray dirs = config["dirs"].toArray();
-    // QJsonArray files = config["files"].toArray();
-    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])"); // source name (alias) will work fine with these characters, i just put here just in case i need.
+    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])");
 
     for (auto &vd : config.vds){
         if (name == vd.name){
             for (const auto &req_dir : req_dirs){
+                const QString req_src = req_dir.toObject().value("src").toString();
                 bool exist = false;
 
                 for (auto &dir : vd.dirs){
-                    if (req_dir.toObject().value("src").toString() == dir.src){
+                    if (req_src == dir.src){
                         exist = true;
                         break;
                     }
                 }
                 if (!exist){
                     directory_t new_dir;
-                    QString name = req_dir.toObject().value("name").toString().replace(invalid, "");
-                    if (name.isEmpty()) name = "auto_name";
-		    for (auto &dir : vd.dirs){
-                        if (name == dir.name){
-                            name += " (duplicated)";
-                            break;
-                        }
-                    }
+                    QString childName = req_dir.toObject().value("name").toString().replace(invalid, "").trimmed();
+                    if (childName.isEmpty()) childName = "auto_name";
+                    childName = makeUniqueAlias(childName, collectVdAliasNames(vd));
 
-                    for (auto &file : vd.files){
-                        if (name == file.name){
-                            name += " (duplicated)";
-                            break;
-                        }
-                    }
-
-                    new_dir.name = name;
-                    new_dir.src = req_dir.toObject().value("src").toString();
+                    new_dir.name = childName;
+                    new_dir.src = req_src;
                     new_dir.can_see = "Anyone";
                     new_dir.can_download = "Anyone";
                     new_dir.can_upload = "No one";
@@ -438,35 +563,24 @@ QHttpServerResponse addVirtualChild(const QHttpServerRequest &request){
                 }
             }
 
-            for (const auto req_file : req_files){
+            for (const auto &req_file : req_files){
+                const QString req_src = req_file.toObject().value("src").toString();
                 bool exist = false;
 
                 for (auto &file : vd.files){
-                    if (req_file.toObject().value("src").toString() == file.src){
+                    if (req_src == file.src){
                         exist = true;
                         break;
                     }
                 }
                 if (!exist){
                     file_t new_file;
-                    QString name = req_file.toObject().value("name").toString().replace(invalid, "");
-                    if (name.isEmpty()) name = "auto_name";  
-		    for (auto &dir : vd.dirs){
-                        if (name == dir.name){
-                            name += " (duplicated)";
-                            break;
-                        }
-                    }
+                    QString childName = req_file.toObject().value("name").toString().replace(invalid, "").trimmed();
+                    if (childName.isEmpty()) childName = "auto_name";
+                    childName = makeUniqueAlias(childName, collectVdAliasNames(vd));
 
-                    for (auto &file : vd.files){
-                        if (name == file.name){
-                            name += " (duplicated)";
-                            break;
-                        }
-                    }
-
-                    new_file.name = name;
-                    new_file.src = req_file.toObject().value("src").toString();
+                    new_file.name = childName;
+                    new_file.src = req_src;
                     new_file.can_see = "Anyone";
                     new_file.can_download = "Anyone";
                     vd.files.push_back(new_file);
@@ -480,8 +594,8 @@ QHttpServerResponse addVirtualChild(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse changeVirtualChild(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse changeVirtualChild(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -499,28 +613,30 @@ QHttpServerResponse changeVirtualChild(const QHttpServerRequest &request){
         return sendStatus("Expect type", QHttpServerResponder::StatusCode::BadRequest);
     }
 
-    // QJsonArray dirs = config["dirs"].toArray();
-    // QJsonArray files = config["files"].toArray();
+    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])");
+    QString req_name = body.value("name").toString().replace(invalid, "").trimmed();
+    QString req_src = body.value("src").toString();
+
     for (auto &vd : config.vds){
         if (body["vd_name"].toString() == vd.name){
-            if ( body.value("name").toString().isEmpty() ) return sendStatus("Name is empty", QHttpServerResponder::StatusCode::BadRequest);
+            if ( req_name.isEmpty() ) return sendStatus("Name is empty", QHttpServerResponder::StatusCode::BadRequest);
 
-	    for (auto &dir : vd.dirs){
-                if (body.value("name").toString() == dir.name && body.value("src").toString() != dir.src){
+            for (auto &dir : vd.dirs){
+                if (req_name == dir.name && req_src != dir.src){
                     return sendStatus("Name already exists", QHttpServerResponder::StatusCode::BadRequest);
                 }
             }
 
             for (auto &file : vd.files){
-                if (body.value("name").toString() == file.name && body.value("src").toString() != file.src){
+                if (req_name == file.name && req_src != file.src){
                     return sendStatus("Name already exists", QHttpServerResponder::StatusCode::BadRequest);
                 }
             }
 
             if (type == "dir"){
                 for (auto &dir : vd.dirs){
-                    if (body.value("src").toString() == dir.src){
-                        dir.name = body.value("name").toString();
+                    if (req_src == dir.src){
+                        dir.name = req_name;
                         dir.can_see = body.value("can_see").toVariant();
                         dir.can_download = body.value("can_download").toVariant();
                         dir.can_upload= body.value("can_upload").toVariant();
@@ -530,8 +646,8 @@ QHttpServerResponse changeVirtualChild(const QHttpServerRequest &request){
                 }
             }else if (type == "file"){
                 for (auto &file : vd.files){
-                    if (body.value("src").toString() == file.src){
-                        file.name = body.value("name").toString();
+                    if (req_src == file.src){
+                        file.name = req_name;
                         file.can_see = body.value("can_see").toVariant();
                         file.can_download = body.value("can_download").toVariant();
                         break;
@@ -546,8 +662,8 @@ QHttpServerResponse changeVirtualChild(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse deleteVirtualChild(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse deleteVirtualChild(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -583,8 +699,8 @@ QHttpServerResponse deleteVirtualChild(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse changeVirtualDirectory(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse changeVirtualDirectory(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());
@@ -597,8 +713,9 @@ QHttpServerResponse changeVirtualDirectory(const QHttpServerRequest &request){
     }
 
     QJsonObject body = doc.object();
+    static const QRegularExpression invalid(R"([<>:"/\\|?*\x00-\x1F])");
     QString old_name = body["old_name"].toString();
-    QString new_name = body["new_name"].toString();
+    QString new_name = body["new_name"].toString().replace(invalid, "").trimmed();
 
     if (old_name != new_name){
         if ( new_name.isEmpty() ) return sendStatus("Name is empty", QHttpServerResponder::StatusCode::BadRequest);
@@ -635,8 +752,8 @@ QHttpServerResponse changeVirtualDirectory(const QHttpServerRequest &request){
     return sendStatus(QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse deleteVirtualDirectory(const QHttpServerRequest &request){
-    QWriteLocker locker(&config.lock);
+inline QHttpServerResponse deleteVirtualDirectory(const QHttpServerRequest &request){
+    QMutexLocker locker(&config.mutex);
 
     if (auto isInvalid = isContentTypeInvalid(request, "application/json")){
         return std::move(isInvalid.value());

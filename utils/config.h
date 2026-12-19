@@ -6,7 +6,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QRandomGenerator64>
-#include <QReadWriteLock>
+#include <QMutex>
 #include "utils/stringUtils.h"
 #include "utils/qtbcrypt.h"
 #include "utils/types.h"
@@ -19,7 +19,7 @@ typedef struct {
     QList<file_t> files;
     QList<vd_t> vds;
 
-    mutable QReadWriteLock lock;
+    mutable QRecursiveMutex mutex;
 } config_t;
 
 extern config_t config;

@@ -31,8 +31,7 @@
                 toast.success("Logon", {
                     duration: 1000
                 })
-                await 
-                goto("/__/admin")
+                await goto("/__/admin")
             }else{
                 toast.error("Invalid username or password", {
                     duration: 5000
@@ -40,14 +39,18 @@
                 isLogining = false;
             }
         }catch{
-
+            toast.error("Login failed", {
+                duration: 5000
+            })
+            isLogining = false;
         }
     }
 
     onMount(async () => {
 		let isLocalhost: boolean;
 
-		if (typeof window !== 'undefined') isLocalhost = window.location.hostname === 'localhost';
+		if (typeof window !== 'undefined')
+			isLocalhost = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname);
 		else isLocalhost = false;
 
 		if (isLocalhost) {

@@ -1,11 +1,6 @@
 QT = core5compat core httpserver network concurrent
 
-win32 {
-    QT += QCoroCore
-}
-
 CONFIG += c++20 cmdline static link_pkgconfig
-QMAKE_CXXFLAGS += -fcoroutines
 
 CONFIG(release, debug|release) {
     QMAKE_LFLAGS_RELEASE += -s
@@ -16,8 +11,6 @@ CONFIG(release, debug|release) {
 
 unix:!macx {
     QMAKE_LFLAGS += -Wl,-rpath,\'\$\$ORIGIN/libs\'
-    INCLUDEPATH += /usr/include/qcoro6 /usr/include/qcoro6/QCoro /usr/include/qcoro6/qcoro
-    LIBS += -lQCoro6Core
 }
 
 DEFINES += ZLIB_STATIC LIBARCHIVE_STATIC
@@ -25,7 +18,7 @@ DEFINES += ZLIB_STATIC LIBARCHIVE_STATIC
 LIBS += -larchive -lbz2 -llzma -lzstd
 
 win32 {
-    LIBS += -liconv -lbcrypt -lws2_32
+    LIBS += -lxmllite -lcharset -llz4 -lb2 -lz -liconv -lpcre2-posix -lpcre2-8 -luuid -lbcrypt -lws2_32 -lgdi32 -lcrypt32
 }
 
 SOURCES += \
@@ -54,6 +47,7 @@ HEADERS += \
     utils/inja.hpp \
     utils/json.hpp \
     utils/log.h \
+    utils/monitor.h \
     utils/openwall_crypt/crypt.h \
     utils/openwall_crypt/crypt_blowfish.h \
     utils/openwall_crypt/crypt_gensalt.h \

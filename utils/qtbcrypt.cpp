@@ -11,11 +11,7 @@
 
 
 #include "qtbcrypt.h"
-
-
-
-#include "qtbcrypt.h"
-#include <time.h>
+#include <QRandomGenerator>
 
 
 
@@ -47,16 +43,19 @@ QString QtBCrypt::generateSalt()
 
 QString QtBCrypt::hashPassword(const QString& password, const QString& salt)
 {
-    char* hash = crypt(password.toLocal8Bit().data(), salt.toLocal8Bit().data());
-    return  hash ? hash : "";
+    char output[64];
+    QByteArray pw = password.toLocal8Bit();
+    QByteArray sl = salt.toLocal8Bit();
+    char* hash = crypt_rn(pw.constData(), sl.constData(), output, sizeof(output));
+    return hash ? QString::fromLatin1(hash) : QString();
 }
 
 
 
 void QtBCrypt::generateRandomBytes(char* outBuffer, int bufferSize)
 {
-    srand(time(0x00));
-    for ( int i = 0 ; i < bufferSize ; ++i ) {
-        outBuffer[i] = rand() % 256;
+    auto *rng = QRandomGenerator::system();
+    for (int i = 0; i < bufferSize; ++i) {
+        outBuffer[i] = static_cast<char>(rng->bounded(256));
     }
 }

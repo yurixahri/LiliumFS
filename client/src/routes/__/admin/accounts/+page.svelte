@@ -74,6 +74,7 @@
                     duration: 5000
                 })
                 await getAccounts();
+                addAccountDialog = { username: '', password: '', is_admin: false };
                 isAddOpen = false;
             }
 	    }catch(error){
@@ -84,7 +85,7 @@
     }
 
 	function openChange(i: number){
-        changeAccountDialog = JSON.parse(JSON.stringify(accounts[i]));
+        changeAccountDialog = { ...JSON.parse(JSON.stringify(accounts[i])), password: '' };
 		isChangeOpen = true;
     }
 
@@ -182,11 +183,7 @@
 					placeholder="Password"
 				></Input>
 
-                <div class="flex items-center gap-3 mt-4">
-                    <Checkbox id="is_admin" bind:checked={addAccountDialog.is_admin} />
-                    <Label for="is_admin">Admin privilege</Label>
-                </div>
-				<div class="flex items-center justify-end">
+				<div class="flex items-center justify-end mt-4">
 					<Button variant="secondary" onclick={async ()=>{await addAccount()}}>Add</Button>
 				</div>
 			</div>

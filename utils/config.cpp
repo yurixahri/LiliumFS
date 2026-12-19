@@ -1,5 +1,6 @@
 #include "utils/config.h"
 #include <QCoreApplication>
+#include <QSaveFile>
 
 config_t config;
 
@@ -18,6 +19,8 @@ config_t config;
 // }
 
 bool writeConfig(){
+    QMutexLocker locker(&config.mutex);
+
     QVariantMap root;
     root["port"] = config.port;
     root["encryption_key"] = config.encryption_key;
@@ -39,14 +42,14 @@ bool writeConfig(){
     root["vds"] = vds;
 
     QJsonDocument doc = QJsonDocument::fromVariant(root);
-    QFile file(QCoreApplication::applicationDirPath() + "/config.json");
+    QSaveFile file(QCoreApplication::applicationDirPath() + "/config.json");
     if (!file.open(QIODevice::WriteOnly)) return false;
     file.write(doc.toJson());
-    return true;
+    return file.commit();
 }
 
 bool getConfig(){
-    QReadLocker locker(&config.lock);
+    QMutexLocker locker(&config.mutex);
 
     if (!QFile::exists(QCoreApplication::applicationDirPath() + "/config.json")) {
         logWarning("Couldn't find config file, exported default config");
