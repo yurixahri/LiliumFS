@@ -869,7 +869,6 @@ int main(int argc, char *argv[])
             const QByteArray encodedName = QUrl::toPercentEncoding(info.fileName());
             const QByteArray fallbackName = info.fileName().toLatin1().toPercentEncoding();
             headers.replaceOrAppend("Content-Type", mimeType.name().toUtf8());
-            headers.replaceOrAppend("Content-Length", QByteArray::number(contentLength));
             headers.replaceOrAppend("Content-Disposition",
                 QString("inline; filename=\"%1\"; filename*=UTF-8''%2")
                     .arg(QString::fromLatin1(fallbackName), QString::fromUtf8(encodedName))
@@ -882,6 +881,7 @@ int main(int argc, char *argv[])
             }
 
             if (request.method() == QHttpServerRequest::Method::Head) {
+                headers.replaceOrAppend("Content-Length", QByteArray::number(contentLength));
                 responder.write(headers, status);
                 return;
             }
